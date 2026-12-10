@@ -1,4 +1,5 @@
 import 'dart:convert';
+import 'dart:io' show Platform;
 import 'package:flutter/foundation.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:sqflite/sqflite.dart';
@@ -23,11 +24,26 @@ class DeviceGallery extends GalleryRepository {
   Future<void> clearFaceModels() => ai.closeFaces();
   @override
   bool get demo => false;
+  bool _limited = false;
+  @override
+  bool get limitedAccess => _limited;
+  @override
+  Map<String, String> get modelStatus => ai.status;
+  @override
+  Future<void> manageLimitedAccess() => PhotoManager.presentLimited();
+  @override
+  Future<void> releaseCache() async {
+    try {
+      await PhotoManager.clearFileCache();
+    } catch (_) {}
+  }
+
   final Map<String, AssetEntity> _assets = {};
   final Map<String, MediaItem> _items = {};
   @override
   Future<bool> requestAccess() async {
     final state = await PhotoManager.requestPermissionExtend();
+    _limited = state == PermissionState.limited;
     return state.isAuth || state.hasAccess;
   }
 
@@ -138,13 +154,29 @@ class DeviceGallery extends GalleryRepository {
 
   @override
   Future<DeleteResult> delete(Set<String> reviewedIds) async {
-    final valid = <String>[];
+    final assets = <AssetEntity>[];
     for (final id in reviewedIds) {
-      if (await AssetEntity.fromId(id) != null) valid.add(id);
+      final asset = await AssetEntity.fromId(id);
+      if (asset != null) assets.add(asset);
     }
-    final deleted = valid.isEmpty
-        ? <String>[]
-        : await PhotoManager.editor.deleteWithIds(valid);
+    var deleted = <String>[];
+    if (assets.isNotEmpty) {
+      if (Platform.isAndroid) {
+        // Trash only. Android 10 and older have no trash, so nothing is deleted there.
+        try {
+          deleted = await PhotoManager.editor.android.moveToTrash(assets);
+        } catch (_) {
+          throw StateError(
+            'This device cannot move photos to the trash (Android 11 or newer is required). Nothing was deleted.',
+          );
+        }
+      } else {
+        // iOS: the system moves photos to Recently Deleted.
+        deleted = await PhotoManager.editor.deleteWithIds([
+          for (final a in assets) a.id,
+        ]);
+      }
+    }
     final confirmed = deleted.toSet().intersection(reviewedIds);
     for (final id in confirmed) {
       _assets.remove(id);
@@ -211,13 +243,25 @@ class DeviceStore extends LocalStore {
 
   @override
   Future<Map<String, dynamic>> read() async {
-    final database = await db,
-        rows = await database.query('local_state'),
-        featureRows = await database.query('local_features');
-    final features = {
-      for (final row in featureRows)
-        row['id'] as String: jsonDecode(row['data'] as String),
-    };
+    final database = await db, rows = await database.query('local_state');
+    // Read in pages so the raw JSON of a large library is never held all at once.
+    final features = <String, dynamic>{};
+    var after = 0;
+    while (true) {
+      final page = await database.query(
+        'local_features',
+        columns: ['rowid', 'id', 'data'],
+        where: 'rowid > ?',
+        whereArgs: [after],
+        orderBy: 'rowid',
+        limit: 500,
+      );
+      if (page.isEmpty) break;
+      for (final row in page) {
+        features[row['id'] as String] = jsonDecode(row['data'] as String);
+      }
+      after = page.last['rowid'] as int;
+    }
     _last = Map.of(features);
     return {
       for (final row in rows)

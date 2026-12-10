@@ -4,7 +4,7 @@ A privacy-first gallery cleaner. It uses on-device AI to sort photos and find si
 
 ![Mikro gallery on a phone](screenshots/mikro-gallery.png)
 
-[Download the Android preview APK](https://github.com/daudibrahimhasan/kosmos/releases/latest/download/app-release.apk) · [All releases](https://github.com/daudibrahimhasan/kosmos/releases)
+[Download the Android preview APK from the latest release](https://github.com/daudibrahimhasan/kosmos/releases) (releases are marked pre-release, so GitHub's `/latest` link does not point to them)
 
 ![Android release build](https://github.com/daudibrahimhasan/kosmos/actions/workflows/android-release.yml/badge.svg)
 

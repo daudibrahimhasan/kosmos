@@ -459,6 +459,29 @@ class _GalleryScreenState extends State<GalleryScreen> {
         ),
       ],
       children: [
+        if (c.repository.limitedAccess)
+          Padding(
+            padding: const EdgeInsets.only(bottom: 16),
+            child: ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: const Icon(CupertinoIcons.info_circle),
+              title: const Text(
+                'Limited photo access',
+                style: TextStyle(fontSize: 13),
+              ),
+              subtitle: const Text(
+                'Mikro only sees the photos you selected. Choose more to clean them too.',
+                style: TextStyle(fontSize: 11, height: 1.6),
+              ),
+              trailing: TextButton(
+                onPressed: () async {
+                  await c.repository.manageLimitedAccess();
+                  await c.connect();
+                },
+                child: const Text('Choose photos'),
+              ),
+            ),
+          ),
         if (search)
           Padding(
             padding: const EdgeInsets.only(bottom: 24),
@@ -1037,6 +1060,16 @@ class _BatchScreenState extends State<BatchScreen> {
   }
 
   Future<void> confirm() async {
+    // Groups with a best shot are duplicates or lookalikes: never delete every copy.
+    if (c.groups(widget.kind).any(
+      (g) => g.bestId != null && g.items.every((a) => selected.contains(a.id)),
+    )) {
+      message(
+        context,
+        'Keep at least one photo in each group. Deselect one from every group you selected entirely.',
+      );
+      return;
+    }
     final count = selected.length;
     final bytes = c.items
         .where((a) => selected.contains(a.id))
@@ -1069,13 +1102,13 @@ class _BatchScreenState extends State<BatchScreen> {
       setState(() => selected.removeAll(result.deleted));
       message(
         context,
-        '${result.deleted.length} ${c.demo ? 'sample items removed' : 'items deleted'}.${result.failed.isNotEmpty ? ' ${result.failed.length} unchanged or cancelled.' : ''}',
+        '${result.deleted.length} ${c.demo ? 'sample items removed' : 'items moved to trash'}.${result.failed.isNotEmpty ? ' ${result.failed.length} unchanged or cancelled.' : ''}',
       );
     } catch (_) {
       if (mounted) {
         message(
           context,
-          'Deletion was not completed. Refresh the library before trying again.',
+          'Nothing was deleted. Check the message above, refresh the library and try again.',
         );
       }
     }
@@ -1396,7 +1429,7 @@ class InsightsScreen extends StatelessWidget {
           spacing: 36,
           runSpacing: 24,
           children: [
-            Stat('Space saved', formatBytes(c.saved)),
+            Stat(c.demo ? 'Space saved' : 'Moved to trash', formatBytes(c.saved)),
             Stat('Reviewed', '${c.reviewed}'),
             Stat(
               'Known storage',
@@ -1590,6 +1623,22 @@ class SettingsScreen extends StatelessWidget {
           ),
           ListTile(
             contentPadding: EdgeInsets.zero,
+            leading: const Icon(CupertinoIcons.doc_text),
+            title: const Text(
+              'Open-source licences',
+              style: TextStyle(fontSize: 13),
+            ),
+            subtitle: const Text(
+              'Models, fonts and libraries',
+              style: TextStyle(fontSize: 11),
+            ),
+            onTap: () => showLicensePage(
+              context: context,
+              applicationName: 'Mikro',
+            ),
+          ),
+          ListTile(
+            contentPadding: EdgeInsets.zero,
             leading: const Icon(CupertinoIcons.star),
             title: const Text('Mikro Plus', style: TextStyle(fontSize: 13)),
             subtitle: const Text(
@@ -1704,30 +1753,25 @@ class ModelStatusScreen extends StatelessWidget {
             ),
           ),
           const Divider(),
-          const ListTile(
-            contentPadding: EdgeInsets.zero,
-            leading: Icon(CupertinoIcons.arrow_down_circle),
-            title: Text('TinyCLIP · bundled', style: TextStyle(fontSize: 13)),
-            subtitle: Text(
-              'Categories, similarity and personal-model inputs · runs during scan',
-              style: TextStyle(fontSize: 11, height: 1.8),
+          for (final e in c.repository.modelStatus.entries)
+            ListTile(
+              contentPadding: EdgeInsets.zero,
+              leading: Icon(
+                e.value == 'loaded'
+                    ? CupertinoIcons.check_mark_circled
+                    : e.value.startsWith('failed')
+                    ? CupertinoIcons.exclamationmark_triangle
+                    : CupertinoIcons.circle,
+              ),
+              title: Text(e.key, style: const TextStyle(fontSize: 13)),
+              subtitle: Text(
+                e.value,
+                style: const TextStyle(fontSize: 11, height: 1.8),
+              ),
             ),
-          ),
-          const ListTile(
-            contentPadding: EdgeInsets.zero,
-            leading: Icon(CupertinoIcons.arrow_down_circle),
-            title: Text(
-              'YuNet + SFace · bundled',
-              style: TextStyle(fontSize: 13),
-            ),
-            subtitle: Text(
-              'Face detection and aligned embeddings · opt-in in People',
-              style: TextStyle(fontSize: 11, height: 1.8),
-            ),
-          ),
           const SizedBox(height: 20),
           const Text(
-            'Models run locally with ONNX Runtime. TinyCLIP supplies semantic embeddings; YuNet landmarks align faces for SFace. People grouping is off until you enable it. No photos or embeddings are uploaded. Native phone performance still needs device validation.',
+            'Models run locally with ONNX Runtime. TinyCLIP supplies semantic embeddings; YuNet landmarks align faces for SFace. People grouping is off until you enable it. No photos or embeddings are uploaded. The list above reflects what is loaded right now. Performance on your phone has not been measured.',
             style: TextStyle(fontSize: 11, height: 1.9),
           ),
         ],

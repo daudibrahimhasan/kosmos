@@ -25,15 +25,31 @@ android {
         // is added automatically by Flutter. (https://developer.android.com/studio/build/configure-apk-splits#configure-APK-versions)
         // You can force using the value of versionCode by specifying the `-P force-version-code-ignoring-abi=true`
         // flag during build.
+        // The bundled ONNX Runtime ships every ABI; keep only 64-bit ARM so local builds match CI.
+        ndk { abiFilters += listOf("arm64-v8a") }
         versionCode = flutter.versionCode
         versionName = flutter.versionName
     }
 
+    // Release key comes from the environment (CI secrets). Without it the build falls back to the
+    // debug key, which differs per machine: those APKs cannot be installed over each other.
+    val releaseKeystore = System.getenv("MIKRO_KEYSTORE")
+    if (releaseKeystore != null) {
+        signingConfigs.create("release") {
+            storeFile = file(releaseKeystore)
+            storePassword = System.getenv("MIKRO_KEYSTORE_PASSWORD")
+            keyAlias = System.getenv("MIKRO_KEY_ALIAS")
+            keyPassword = System.getenv("MIKRO_KEY_PASSWORD")
+        }
+    } else {
+        logger.warn("MIKRO_KEYSTORE not set: release APK is signed with the debug key.")
+    }
+
     buildTypes {
         release {
-            // TODO: Add your own signing config for the release build.
-            // Signing with the debug keys for now, so `flutter run --release` works.
-            signingConfig = signingConfigs.getByName("debug")
+            signingConfig = signingConfigs.getByName(
+                if (releaseKeystore != null) "release" else "debug",
+            )
         }
     }
 }

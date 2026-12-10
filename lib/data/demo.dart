@@ -15,6 +15,8 @@ class DemoGallery extends GalleryRepository {
   String get libraryLabel =>
       neural ? 'SAMPLE PHOTOS · REAL LOCAL AI' : super.libraryLabel;
   @override
+  Map<String, String> get modelStatus => neural ? ai.status : const {};
+  @override
   Future<void> clearFaceModels() => ai.closeFaces();
   @override
   bool get demo => true;

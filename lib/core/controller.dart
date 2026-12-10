@@ -2,6 +2,7 @@ import 'package:flutter/foundation.dart';
 import 'dart:async';
 import 'vectors.dart';
 import '../ml/engine.dart';
+import '../ml/vision.dart' show boxIou;
 import 'models.dart';
 
 class GalleryController extends ChangeNotifier {
@@ -33,7 +34,12 @@ class GalleryController extends ChangeNotifier {
   int scanned = 0, scanFailures = 0, saved = 0;
   String? error;
   Future<void> _writes = Future.value();
-  bool _pause = false;
+  bool _pause = false, _interrupted = false;
+  // Labels of photos that were deleted, so deleting never erases what the model learned.
+  List<Map<String, dynamic>> archivedLabels = [];
+  int _featuresRev = 0;
+  int? _similarRev;
+  List<ReviewGroup> _similarCache = const [];
   bool get demo => repository.demo;
   int sizeOf(MediaItem a) => features[a.id]?.bytes ?? a.bytes;
   int get totalBytes => items.fold(0, (n, a) => n + sizeOf(a));
@@ -67,6 +73,13 @@ class GalleryController extends ChangeNotifier {
       if (!peopleEnabled) _stripFaces();
       removedSamples = Set<String>.from(s['removedSamples'] ?? []);
       audit = (s['audit'] as List? ?? [])
+          .map((e) => Map<String, dynamic>.from(e))
+          .toList();
+      // A delete that never recorded its outcome was interrupted; do not leave it looking pending.
+      for (final entry in audit.where((e) => e['status'] == 'requested')) {
+        entry['status'] = 'interrupted';
+      }
+      archivedLabels = (s['archivedLabels'] as List? ?? [])
           .map((e) => Map<String, dynamic>.from(e))
           .toList();
       final compatible = s['modelVersion'] == PreferenceModel.version;
@@ -107,6 +120,7 @@ class GalleryController extends ChangeNotifier {
       'pending': pending.toList(),
       'removedSamples': removedSamples.toList(),
       'audit': audit.map((a) => Map.of(a)).toList(),
+      'archivedLabels': archivedLabels,
       'weights': List.of(model.weights),
       'labels': model.labels,
       'modelVersion': PreferenceModel.version,
@@ -132,6 +146,7 @@ class GalleryController extends ChangeNotifier {
             : found;
         final ids = items.map((a) => a.id).toSet();
         features.removeWhere((k, v) => !ids.contains(k));
+        _featuresRev++;
         stamps.removeWhere((k, v) => !ids.contains(k));
         decisions.removeWhere((k, v) => !ids.contains(k));
         pending.removeWhere((id) => !ids.contains(id));
@@ -150,14 +165,17 @@ class GalleryController extends ChangeNotifier {
     }
     busy = false;
     notifyListeners();
-    if (resumePeopleScan) await scan();
+    if (resumePeopleScan || (_interrupted && allowed)) await scan();
   }
 
   Future<void> scan() async {
     if (scanning || !allowed || deleting || busy) return;
     scanning = true;
     _pause = false;
+    _interrupted = false;
     scanFailures = 0;
+    var streak = 0;
+    final tick = Stopwatch()..start();
     error = null;
     scanned = 0;
     _scanDone = Completer<void>();
@@ -176,16 +194,34 @@ class GalleryController extends ChangeNotifier {
               cached: sameAsset ? old : null,
             );
             if (!peopleEnabled) result = result.withAi(clearFaces: true);
+            _carryFaceEdits(a.id, old, result);
             features[a.id] = result;
+            _featuresRev++;
             stamps[a.id] = a.modified.millisecondsSinceEpoch;
+            streak = 0;
           } catch (e) {
             scanFailures++;
+            streak++;
             error = 'Analysis failed for $scanFailures items. ${e.toString()}';
+            if (streak >= 10) {
+              // Something systemic (model or storage) is wrong; stop instead of failing every photo.
+              error =
+                  'Scan stopped after 10 failures in a row. Last error: ${e.toString()}';
+              break;
+            }
           }
         }
         scanned++;
-        await persist();
-        notifyListeners();
+        // Saving rewrites all state, so batch it. An interruption loses at most 25 photos of work.
+        if (scanned % 25 == 0) {
+          await persist();
+          await repository.releaseCache();
+        }
+        // Progress only needs a few repaints per second; every photo made the UI recompute everything.
+        if (tick.elapsedMilliseconds >= 250) {
+          tick.reset();
+          notifyListeners();
+        }
       }
       _rebuildPeople();
       _retrain();
@@ -193,6 +229,8 @@ class GalleryController extends ChangeNotifier {
     } catch (_) {
       error = 'Scan paused because local data could not be saved. Try again.';
     } finally {
+      await repository.releaseCache();
+      _interrupted = _pause && scanned < items.length;
       scanning = false;
       _scanDone?.complete();
       _scanDone = null;
@@ -260,6 +298,9 @@ class GalleryController extends ChangeNotifier {
     }
     if (kind == CleanKind.similar &&
         features.values.any((f) => f.embedding.length == 512)) {
+      // Grouping compares many 512-d vectors; reuse it until photos or features change.
+      final rev = Object.hash(_featuresRev, items.length, features.length);
+      if (_similarRev == rev) return _similarCache;
       final buckets = <String, List<MediaItem>>{},
           groups = <List<MediaItem>>[],
           membership = <String, int>{};
@@ -309,6 +350,8 @@ class GalleryController extends ChangeNotifier {
           ),
         );
       }
+      _similarRev = rev;
+      _similarCache = out;
       return out;
     }
     if (kind == CleanKind.similar) {
@@ -419,6 +462,9 @@ class GalleryController extends ChangeNotifier {
   void _retrain() {
     // Rebuild latest labels; repeated decisions cannot inflate training count.
     model = PreferenceModel();
+    for (final a in archivedLabels) {
+      model.update(unpackVector(a['v']), a['d'] == true);
+    }
     for (final item in items) {
       final label = decisions[item.id];
       final f = features[item.id];
@@ -450,15 +496,35 @@ class GalleryController extends ChangeNotifier {
       };
       audit.add(entry);
       await persist();
-      final result = await repository.delete(Set.of(selected));
+      final DeleteResult result;
+      try {
+        result = await repository.delete(Set.of(selected));
+      } catch (_) {
+        entry.addAll({'failed': selected.length, 'status': 'failed'});
+        await persist();
+        rethrow;
+      }
       final successful = result.deleted.intersection(selected);
       if (demo) removedSamples.addAll(successful);
       final bytes = items
           .where((a) => successful.contains(a.id))
           .fold(0, (n, a) => n + sizeOf(a));
+      for (final a in items.where((a) => successful.contains(a.id))) {
+        final label = decisions[a.id], f = features[a.id];
+        if (f != null && (label == 'keep' || label == 'delete')) {
+          archivedLabels.add({
+            'v': packVector(model.vector(a, f)),
+            'd': label == 'delete',
+          });
+        }
+      }
+      if (archivedLabels.length > 2000) {
+        archivedLabels.removeRange(0, archivedLabels.length - 2000);
+      }
       items.removeWhere((a) => successful.contains(a.id));
       for (final id in successful) {
         features.remove(id);
+        _featuresRev++;
         stamps.remove(id);
         decisions.remove(id);
         pending.remove(id);
@@ -507,6 +573,36 @@ class GalleryController extends ChangeNotifier {
 
   String personName(String id) =>
       personNames[id] ?? 'Person ${id.split('-').last}';
+  // New face detections get new keys (rects shift slightly). Move names, merges and exclusions
+  // from each old face to the new face that overlaps it, so corrections survive a rescan.
+  void _carryFaceEdits(String assetId, Features? old, Features fresh) {
+    if (old == null || old.faces.isEmpty || fresh.faces.isEmpty) return;
+    for (final o in old.faces) {
+      final oldKey = o.key(assetId);
+      final group = faceGroups[oldKey], excluded = excludedFaces.contains(oldKey);
+      if (group == null && !excluded) continue;
+      FaceSample? match;
+      var best = .5;
+      for (final n in fresh.faces) {
+        final iou = boxIou(
+          [o.rect[0], o.rect[1], o.rect[2], o.rect[3]],
+          [n.rect[0], n.rect[1], n.rect[2], n.rect[3]],
+        );
+        if (iou > best) {
+          best = iou;
+          match = n;
+        }
+      }
+      if (match == null) continue;
+      final newKey = match.key(assetId);
+      if (newKey == oldKey) continue;
+      faceGroups.remove(oldKey);
+      excludedFaces.remove(oldKey);
+      if (group != null) faceGroups[newKey] = group;
+      if (excluded) excludedFaces.add(newKey);
+    }
+  }
+
   void _stripFaces() {
     features = features.map(
       (id, f) => MapEntry(id, f.withAi(clearFaces: true)),
@@ -666,6 +762,7 @@ class GalleryController extends ChangeNotifier {
         decisions = {};
         pending = {};
         removedSamples = {};
+        archivedLabels = [];
         audit = [];
         saved = 0;
         peopleEnabled = false;
@@ -683,7 +780,7 @@ class GalleryController extends ChangeNotifier {
 
   List<MediaItem> reviewCandidates() {
     final candidates = List<MediaItem>.of(items);
-    double score(MediaItem a) {
+    double rank(MediaItem a) {
       final f = features[a.id];
       if (f == null) return 0;
       final p = model.predict(model.vector(a, f));
@@ -693,7 +790,8 @@ class GalleryController extends ChangeNotifier {
           (model.labels >= 25 ? 1 - (p - .5).abs() * 2 : 0);
     }
 
-    candidates.sort((a, b) => score(b).compareTo(score(a)));
+    final scores = {for (final a in candidates) a.id: rank(a)};
+    candidates.sort((a, b) => scores[b.id]!.compareTo(scores[a.id]!));
     final buckets = <String, List<MediaItem>>{};
     for (final a in candidates) {
       (buckets[features[a.id]?.category ?? 'Other'] ??= []).add(a);
@@ -722,6 +820,7 @@ class GalleryController extends ChangeNotifier {
 
   Future<void> resetLearning() async {
     model = PreferenceModel();
+    archivedLabels.clear();
     decisions.clear();
     pending.clear();
     await persist();

@@ -8,11 +8,39 @@ import '../core/models.dart';
 import '../core/vectors.dart';
 import 'vision.dart';
 
-Float32List prepareClipPixels(Uint8List bytes) =>
-    clipPixels(decodePhoto(bytes));
+// Runs in a worker isolate: decode once, produce every tensor this photo needs.
+Map<String, Object?> prepareInputs(Map<String, Object?> job) {
+  final image = decodePhoto(job['bytes'] as Uint8List);
+  return {
+    'clip': job['clip'] == true ? clipPixels(image) : null,
+    'det': job['det'] == true ? detectorPixels(image) : null,
+    'w': image.width,
+    'h': image.height,
+  };
+}
+
+// Aligns and measures each detected face off the UI isolate. A bad face yields null.
+List<Map<String, Object?>?> alignFaces(Map<String, Object?> job) {
+  final image = decodePhoto(job['bytes'] as Uint8List);
+  return [
+    for (final landmarks in job['landmarks'] as List)
+      () {
+        try {
+          final pixels = alignedFace(image, List<double>.from(landmarks));
+          return <String, Object?>{
+            'pixels': pixels,
+            'sharp': faceSharpness(pixels),
+          };
+        } on FormatException {
+          return null;
+        }
+      }(),
+  ];
+}
 
 class AiEngine {
-  static const version = 'tinyclip-vit8m-v1';
+  // v2: preprocessing now matches the reference resize; v1 embeddings are recomputed.
+  static const version = 'tinyclip-vit8m-v2';
   static const faceVersion = 'yunet320-sface-v1';
   final OnnxRuntime _runtime = OnnxRuntime();
   OrtSession? _image, _detector, _face;
@@ -33,15 +61,46 @@ class AiEngine {
     _categories = (data['vectors'] as Map).map(
       (k, v) => MapEntry(k.toString(), unitVector(List<num>.from(v))),
     );
-    _image = await _runtime.createSessionFromAsset(
-      _modelAsset('tinyclip-image.onnx'),
-      options: OrtSessionOptions(
-        intraOpNumThreads: 1,
-        interOpNumThreads: 1,
-        useArena: false,
-      ),
-    );
+    _image = await _open('tinyclip-image.onnx');
     lastError = null;
+  }
+
+  final Map<String, String> _errors = {};
+  Future<OrtSession> _open(String file) async {
+    try {
+      final session = await _runtime.createSessionFromAsset(
+        _modelAsset(file),
+        options: OrtSessionOptions(
+          intraOpNumThreads: 1,
+          interOpNumThreads: 1,
+          useArena: false,
+        ),
+      );
+      _errors.remove(file);
+      return session;
+    } catch (e) {
+      _errors[file] = e.toString();
+      rethrow;
+    }
+  }
+
+  // Real runtime state, not a description of what is bundled.
+  Map<String, String> get status {
+    String of(OrtSession? s, String file, {String idle = 'not loaded yet'}) =>
+        s != null
+        ? 'loaded'
+        : _errors[file] != null
+        ? 'failed: ${_errors[file]}'
+        : idle;
+    return {
+      'TinyCLIP': _image != null
+          ? 'loaded'
+          : lastError != null
+          ? 'failed: $lastError'
+          : 'not loaded yet',
+      'YuNet': of(_detector, 'yunet.onnx', idle: 'loads when People is used'),
+      'SFace': of(_face, 'sface.onnx', idle: 'loads when a face is found'),
+    };
   }
 
   Future<Map<String, List<double>>> _run(
@@ -77,17 +136,27 @@ class AiEngine {
     bool video = false,
   }) async {
     await load();
-
-    final embedding = base.version == version && base.embedding.length == 512
-        ? base.embedding
-        : unitVector(
-            (await _run(_image!, await compute(prepareClipPixels, bytes), [
-              1,
-              3,
-              224,
-              224,
-            ])).values.first,
-          );
+    final needClip = !(base.version == version && base.embedding.length == 512);
+    final needFaces = people && !video && base.faceVersion != faceVersion;
+    final prep = needClip || needFaces
+        ? await compute(prepareInputs, <String, Object?>{
+            'bytes': bytes,
+            'clip': needClip,
+            'det': needFaces,
+          })
+        : null;
+    final embedding = needClip
+        ? Float32List.fromList(
+            unitVector(
+              (await _run(_image!, prep!['clip'] as Float32List, [
+                1,
+                3,
+                224,
+                224,
+              ])).values.first,
+            ),
+          )
+        : base.embedding;
     if (embedding.length != 512) throw StateError('Invalid TinyCLIP output.');
     final scores = _categories.map((k, v) => MapEntry(k, cosine(embedding, v)));
     final ranked = scores.entries.toList()
@@ -98,53 +167,53 @@ class AiEngine {
         : ranked.first.key;
     List<FaceSample> faces = [];
     if (people && !video) {
-      final image = await compute(decodePhoto, bytes);
-      if (base.faceVersion == faceVersion) {
+      if (!needFaces) {
         faces = base.faces;
       } else {
-        _detector ??= await _runtime.createSessionFromAsset(
-          _modelAsset('yunet.onnx'),
-          options: OrtSessionOptions(
-            intraOpNumThreads: 1,
-            interOpNumThreads: 1,
-            useArena: false,
-          ),
-        );
+        final width = prep!['w'] as int, height = prep['h'] as int;
+        _detector ??= await _open('yunet.onnx');
         final detections = decodeYuNet(
-          await _run(_detector!, detectorPixels(image), [1, 3, 320, 320]),
-          image.width,
-          image.height,
+          await _run(_detector!, prep['det'] as Float32List, [1, 3, 320, 320]),
+          width,
+          height,
         );
         // Never load or run SFace on a photo without an accepted face detection.
-        for (final detection in detections) {
-          final aligned = alignedFace(image, detection.landmarks);
-          final sharpness = faceSharpness(aligned);
-          if (sharpness < 20) continue;
-          _face ??= await _runtime.createSessionFromAsset(
-            _modelAsset('sface.onnx'),
-            options: OrtSessionOptions(
-              intraOpNumThreads: 1,
-              interOpNumThreads: 1,
-              useArena: false,
-            ),
-          );
-          final vector = unitVector(
-            (await _run(_face!, aligned, [1, 3, 112, 112])).values.first,
-          );
-          if (vector.length != 128) continue;
-          final box = detection.box;
-          faces.add(
-            FaceSample(
-              [
-                box[0] / image.width,
-                box[1] / image.height,
-                box[2] / image.width,
-                box[3] / image.height,
-              ],
-              vector,
-              detection.score * (sharpness / 300).clamp(0.0, 1.0),
-            ),
-          );
+        if (detections.isNotEmpty) {
+          final aligned = await compute(alignFaces, <String, Object?>{
+            'bytes': bytes,
+            'landmarks': [for (final d in detections) d.landmarks],
+          });
+          for (var i = 0; i < detections.length; i++) {
+            final item = aligned[i];
+            if (item == null) continue;
+            final sharpness = item['sharp'] as double;
+            if (sharpness < 20) continue;
+            _face ??= await _open('sface.onnx');
+            final vector = Float32List.fromList(
+              unitVector(
+                (await _run(_face!, item['pixels'] as Float32List, [
+                  1,
+                  3,
+                  112,
+                  112,
+                ])).values.first,
+              ),
+            );
+            if (vector.length != 128) continue;
+            final detection = detections[i], box = detection.box;
+            faces.add(
+              FaceSample(
+                [
+                  box[0] / width,
+                  box[1] / height,
+                  box[2] / width,
+                  box[3] / height,
+                ],
+                vector,
+                detection.score * (sharpness / 300).clamp(0.0, 1.0),
+              ),
+            );
+          }
         }
       }
     }

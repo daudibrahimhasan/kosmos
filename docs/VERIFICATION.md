@@ -31,3 +31,7 @@ November 4, 2026. Flutter 3.47.9, Dart 3.13.7, Chrome 156.
 - Native Android/iOS inference has not been built or run here. iOS deployment target is set to 16.0 for the selected plugin. Physical-device accuracy, speed, memory, battery and thermal checks remain open.
 
 This browser smoke test uses a dozen bundled stock photos, not personal galleries. It does not establish face-clustering accuracy or production performance. The earlier visual review applies to the interface preview, not model quality.
+
+## Audit fixes (unreleased)
+
+`flutter analyze`: no issues. `flutter test`: 31 passed (new tests cover the duplicate-group guard, compact vector storage, label retention after deletion, failed and interrupted deletes, the scan failure breaker, and face-name carry-over). No ONNX model or Android API is exercised by these tests. On a desktop run of the bundled models, the resize change raised agreement with the reference preprocessing (embedding cosine 0.982-0.998, previously 0.951-0.987). Moving photos to trash, limited-access selection, release signing and scan behaviour on a phone are untested.

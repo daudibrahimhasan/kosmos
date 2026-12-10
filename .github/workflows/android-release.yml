@@ -23,7 +23,21 @@ jobs:
       - run: flutter pub get
       - run: flutter analyze
       - run: flutter test
+      - name: Prepare release keystore
+        env:
+          KEYSTORE_BASE64: ${{ secrets.MIKRO_KEYSTORE_BASE64 }}
+        run: |
+          if [ -n "$KEYSTORE_BASE64" ]; then
+            echo "$KEYSTORE_BASE64" | base64 -d > "$RUNNER_TEMP/mikro.jks"
+            echo "MIKRO_KEYSTORE=$RUNNER_TEMP/mikro.jks" >> "$GITHUB_ENV"
+          else
+            echo "::warning::MIKRO_KEYSTORE_BASE64 secret missing; APK will be debug-signed."
+          fi
       - run: flutter build apk --release --target-platform android-arm64
+        env:
+          MIKRO_KEYSTORE_PASSWORD: ${{ secrets.MIKRO_KEYSTORE_PASSWORD }}
+          MIKRO_KEY_ALIAS: ${{ secrets.MIKRO_KEY_ALIAS }}
+          MIKRO_KEY_PASSWORD: ${{ secrets.MIKRO_KEY_PASSWORD }}
 
       - uses: softprops/action-gh-release@v2
         with:

@@ -15,12 +15,17 @@ im.Image decodePhoto(Uint8List bytes) {
 }
 
 Float32List clipPixels(im.Image image) {
-  final scale = 224 / math.min(image.width, image.height);
+  // Shorter side is exactly 224 (floor() could give 223); the longer side is rounded.
+  final portrait = image.width <= image.height;
+  final longSide = math.max(
+    224,
+    ((portrait ? image.height : image.width) * 224 / (portrait ? image.width : image.height)).round(),
+  );
   final resized = im.copyResize(
     image,
-    width: (image.width * scale).floor(),
-    height: (image.height * scale).floor(),
-    interpolation: im.Interpolation.cubic,
+    width: portrait ? 224 : longSide,
+    height: portrait ? longSide : 224,
+    interpolation: im.Interpolation.average,
   );
   final x0 = (resized.width - 224) ~/ 2, y0 = (resized.height - 224) ~/ 2;
   const mean = [0.48145466, 0.4578275, 0.40821073],

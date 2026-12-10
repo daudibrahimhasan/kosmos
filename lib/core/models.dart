@@ -1,5 +1,21 @@
+import 'dart:convert';
 import 'dart:math' as math;
 import 'dart:typed_data';
+
+// Vectors are stored as base64 float32 (~2.7 KB) instead of JSON doubles (~10 KB).
+// Old rows that hold a JSON list still load.
+Object packVector(List<double> v) =>
+    v.isEmpty ? '' : base64Encode(Float32List.fromList(v).buffer.asUint8List());
+
+// Returns a Float32List (a List<double>): 4 bytes per value in memory instead of a boxed double.
+List<double> unpackVector(Object? raw) {
+  if (raw is List) {
+    return Float32List.fromList(raw.map((e) => (e as num).toDouble()).toList());
+  }
+  if (raw is! String || raw.isEmpty) return Float32List(0);
+  final bytes = Uint8List.fromList(base64Decode(raw));
+  return Float32List.view(bytes.buffer, 0, bytes.length ~/ 4);
+}
 
 enum Decision { keep, delete, skip }
 
@@ -53,7 +69,7 @@ class Features {
     this.version = 'deterministic-v1',
   });
   Map<String, dynamic> toJson() => {
-    'embedding': embedding,
+    'embedding': packVector(embedding),
     'categoryScores': categoryScores,
     'faces': faces.map((f) => f.toJson()).toList(),
     'faceVersion': faceVersion,
@@ -66,9 +82,7 @@ class Features {
     'version': version,
   };
   factory Features.fromJson(Map<String, dynamic> j) => Features(
-    embedding: List<double>.from(
-      (j['embedding'] as List? ?? []).map((e) => (e as num).toDouble()),
-    ),
+    embedding: unpackVector(j['embedding']),
     categoryScores: (j['categoryScores'] as Map? ?? {}).map(
       (k, v) => MapEntry(k.toString(), (v as num).toDouble()),
     ),
@@ -116,14 +130,12 @@ class FaceSample {
       '$assetId/${rect.map((v) => (v * 1000).round()).join(',')}';
   Map<String, dynamic> toJson() => {
     'rect': rect,
-    'embedding': embedding,
+    'embedding': packVector(embedding),
     'quality': quality,
   };
   factory FaceSample.fromJson(Map<String, dynamic> j) => FaceSample(
     List<double>.from((j['rect'] as List).map((e) => (e as num).toDouble())),
-    List<double>.from(
-      (j['embedding'] as List).map((e) => (e as num).toDouble()),
-    ),
+    unpackVector(j['embedding']),
     (j['quality'] as num).toDouble(),
   );
 }
@@ -148,7 +160,12 @@ abstract class GalleryRepository {
   String get libraryLabel =>
       demo ? 'SAMPLE LIBRARY · LOCAL PREVIEW' : 'DEVICE LIBRARY';
   String get deletionExplanation =>
-      'The system may ask you to confirm. Recently Deleted availability depends on your device.';
+      'Items move to your device trash or Recently Deleted. The system asks you to confirm, and you can restore them for about 30 days.';
+  bool get limitedAccess => false;
+  Future<void> manageLimitedAccess() async {}
+  // Frees temporary copies the platform made while reading originals.
+  Future<void> releaseCache() async {}
+  Map<String, String> get modelStatus => const {};
   Future<void> clearFaceModels() async {}
   Future<bool> importPhotos() async => false;
   bool get demo;
