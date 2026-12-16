@@ -39,6 +39,17 @@ jobs:
           MIKRO_KEY_ALIAS: ${{ secrets.MIKRO_KEY_ALIAS }}
           MIKRO_KEY_PASSWORD: ${{ secrets.MIKRO_KEY_PASSWORD }}
 
+      - name: Verify APK contains only ARM64 native libraries
+        run: |
+          python3 - <<'PY'
+          from zipfile import ZipFile
+          with ZipFile("build/app/outputs/flutter-apk/app-release.apk") as apk:
+              abis = {name.split("/")[1] for name in apk.namelist()
+                      if name.startswith("lib/") and name.endswith(".so")}
+          if abis != {"arm64-v8a"}:
+              raise SystemExit(f"Unexpected APK ABIs: {sorted(abis)}")
+          PY
+
       - uses: softprops/action-gh-release@v2
         with:
           name: Mikro ${{ github.ref_name }}

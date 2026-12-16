@@ -45,8 +45,13 @@ android {
         logger.warn("MIKRO_KEYSTORE not set: release APK is signed with the debug key.")
     }
 
+    packaging {
+        jniLibs.excludes += setOf("lib/armeabi-v7a/**", "lib/x86/**", "lib/x86_64/**")
+    }
+
     buildTypes {
         release {
+            proguardFiles("onnx-rules.pro")
             signingConfig = signingConfigs.getByName(
                 if (releaseKeystore != null) "release" else "debug",
             )

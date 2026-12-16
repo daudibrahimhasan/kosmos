@@ -57,7 +57,13 @@ class _HomeState extends State<Home> with WidgetsBindingObserver {
 
   @override
   void didChangeAppLifecycleState(AppLifecycleState state) {
-    if (state == AppLifecycleState.resumed && c.allowed) c.connect();
+    if (state == AppLifecycleState.resumed && c.allowed) {
+      c.resumeScanOnForeground(
+        () =>
+            mounted &&
+            WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed,
+      );
+    }
     if (state == AppLifecycleState.paused) c.pause();
   }
 
@@ -1061,9 +1067,12 @@ class _BatchScreenState extends State<BatchScreen> {
 
   Future<void> confirm() async {
     // Groups with a best shot are duplicates or lookalikes: never delete every copy.
-    if (c.groups(widget.kind).any(
-      (g) => g.bestId != null && g.items.every((a) => selected.contains(a.id)),
-    )) {
+    if (c
+        .groups(widget.kind)
+        .any(
+          (g) =>
+              g.bestId != null && g.items.every((a) => selected.contains(a.id)),
+        )) {
       message(
         context,
         'Keep at least one photo in each group. Deselect one from every group you selected entirely.',
@@ -1104,11 +1113,13 @@ class _BatchScreenState extends State<BatchScreen> {
         context,
         '${result.deleted.length} ${c.demo ? 'sample items removed' : 'items moved to trash'}.${result.failed.isNotEmpty ? ' ${result.failed.length} unchanged or cancelled.' : ''}',
       );
-    } catch (_) {
+    } catch (e) {
       if (mounted) {
         message(
           context,
-          'Nothing was deleted. Check the message above, refresh the library and try again.',
+          e is UnsupportedError
+              ? e.message ?? 'Trash is unavailable on this device.'
+              : 'Could not confirm the trash result. Refresh your library or check the system trash before trying again.',
         );
       }
     }
@@ -1429,7 +1440,10 @@ class InsightsScreen extends StatelessWidget {
           spacing: 36,
           runSpacing: 24,
           children: [
-            Stat(c.demo ? 'Space saved' : 'Moved to trash', formatBytes(c.saved)),
+            Stat(
+              c.demo ? 'Space saved' : 'Moved to trash',
+              formatBytes(c.saved),
+            ),
             Stat('Reviewed', '${c.reviewed}'),
             Stat(
               'Known storage',
@@ -1632,10 +1646,8 @@ class SettingsScreen extends StatelessWidget {
               'Models, fonts and libraries',
               style: TextStyle(fontSize: 11),
             ),
-            onTap: () => showLicensePage(
-              context: context,
-              applicationName: 'Mikro',
-            ),
+            onTap: () =>
+                showLicensePage(context: context, applicationName: 'Mikro'),
           ),
           ListTile(
             contentPadding: EdgeInsets.zero,

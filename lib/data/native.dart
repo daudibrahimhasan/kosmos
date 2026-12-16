@@ -1,6 +1,7 @@
 import 'dart:convert';
 import 'dart:io' show Platform;
 import 'package:flutter/foundation.dart';
+import 'package:flutter/services.dart';
 import 'package:photo_manager/photo_manager.dart';
 import 'package:sqflite/sqflite.dart';
 import 'package:path/path.dart' as p;
@@ -165,10 +166,13 @@ class DeviceGallery extends GalleryRepository {
         // Trash only. Android 10 and older have no trash, so nothing is deleted there.
         try {
           deleted = await PhotoManager.editor.android.moveToTrash(assets);
-        } catch (_) {
-          throw StateError(
-            'This device cannot move photos to the trash (Android 11 or newer is required). Nothing was deleted.',
-          );
+        } on PlatformException catch (e) {
+          if (e.code == 'The api not support 29 or lower.') {
+            throw UnsupportedError(
+              'Moving photos to trash requires Android 11 or later.',
+            );
+          }
+          rethrow;
         }
       } else {
         // iOS: the system moves photos to Recently Deleted.

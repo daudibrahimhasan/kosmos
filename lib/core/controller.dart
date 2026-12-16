@@ -131,6 +131,11 @@ class GalleryController extends ChangeNotifier {
     return write;
   }
 
+  Future<void> resumeScanOnForeground(bool Function() isForeground) async {
+    if (_pause) await _scanDone?.future;
+    if (isForeground()) await connect();
+  }
+
   Future<void> connect() async {
     if (busy || scanning || deleting) return;
     busy = true;
@@ -579,7 +584,8 @@ class GalleryController extends ChangeNotifier {
     if (old == null || old.faces.isEmpty || fresh.faces.isEmpty) return;
     for (final o in old.faces) {
       final oldKey = o.key(assetId);
-      final group = faceGroups[oldKey], excluded = excludedFaces.contains(oldKey);
+      final group = faceGroups[oldKey],
+          excluded = excludedFaces.contains(oldKey);
       if (group == null && !excluded) continue;
       FaceSample? match;
       var best = .5;
