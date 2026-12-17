@@ -157,6 +157,7 @@ class GalleryController extends ChangeNotifier {
         pending.removeWhere((id) => !ids.contains(id));
         _rebuildPeople();
         _retrain();
+        await _refreshSimilarGroups();
         await persist();
         resumePeopleScan =
             peopleEnabled &&
@@ -179,13 +180,14 @@ class GalleryController extends ChangeNotifier {
     _pause = false;
     _interrupted = false;
     scanFailures = 0;
-    var streak = 0;
+    var streak = 0, analysesSinceCacheClear = 0;
     final tick = Stopwatch()..start();
     error = null;
     scanned = 0;
     _scanDone = Completer<void>();
     notifyListeners();
     try {
+      var updatedSinceSave = 0;
       for (final a in List<MediaItem>.of(items)) {
         if (_pause) break;
         final sameAsset = stamps[a.id] == a.modified.millisecondsSinceEpoch;
@@ -193,6 +195,7 @@ class GalleryController extends ChangeNotifier {
         if (!sameAsset ||
             old?.version != repository.analysisVersion ||
             (peopleEnabled && old?.faceVersion != AiEngine.faceVersion)) {
+          analysesSinceCacheClear++;
           try {
             var result = await repository.analyze(
               a,
@@ -204,6 +207,7 @@ class GalleryController extends ChangeNotifier {
             _featuresRev++;
             stamps[a.id] = a.modified.millisecondsSinceEpoch;
             streak = 0;
+            updatedSinceSave++;
           } catch (e) {
             scanFailures++;
             streak++;
@@ -218,9 +222,13 @@ class GalleryController extends ChangeNotifier {
         }
         scanned++;
         // Saving rewrites all state, so batch it. An interruption loses at most 25 photos of work.
-        if (scanned % 25 == 0) {
+        if (updatedSinceSave >= 25) {
           await persist();
+          updatedSinceSave = 0;
+        }
+        if (analysesSinceCacheClear >= 25) {
           await repository.releaseCache();
+          analysesSinceCacheClear = 0;
         }
         // Progress only needs a few repaints per second; every photo made the UI recompute everything.
         if (tick.elapsedMilliseconds >= 250) {
@@ -230,11 +238,12 @@ class GalleryController extends ChangeNotifier {
       }
       _rebuildPeople();
       _retrain();
+      await _refreshSimilarGroups();
       await persist();
     } catch (_) {
       error = 'Scan paused because local data could not be saved. Try again.';
     } finally {
-      await repository.releaseCache();
+      if (analysesSinceCacheClear > 0) await repository.releaseCache();
       _interrupted = _pause && scanned < items.length;
       scanning = false;
       _scanDone?.complete();
@@ -245,6 +254,21 @@ class GalleryController extends ChangeNotifier {
 
   void pause() {
     _pause = true;
+  }
+
+  int get _groupRevision =>
+      Object.hash(_featuresRev, items.length, features.length);
+
+  Future<void> _refreshSimilarGroups() async {
+    final revision = _groupRevision;
+    if (_similarRev == revision ||
+        !features.values.any((f) => f.embedding.length == 512)) {
+      return;
+    }
+    final groups = await compute(_semanticGroups, (items, features));
+    if (revision != _groupRevision) return;
+    _similarCache = groups;
+    _similarRev = revision;
   }
 
   List<ReviewGroup> groups(CleanKind kind) {
@@ -304,57 +328,9 @@ class GalleryController extends ChangeNotifier {
     if (kind == CleanKind.similar &&
         features.values.any((f) => f.embedding.length == 512)) {
       // Grouping compares many 512-d vectors; reuse it until photos or features change.
-      final rev = Object.hash(_featuresRev, items.length, features.length);
+      final rev = _groupRevision;
       if (_similarRev == rev) return _similarCache;
-      final buckets = <String, List<MediaItem>>{},
-          groups = <List<MediaItem>>[],
-          membership = <String, int>{};
-      final photos = items
-          .where((a) => !a.video && features[a.id]?.embedding.length == 512)
-          .toList();
-      for (final item in photos) {
-        final vector = features[item.id]!.embedding;
-        final candidates = <MediaItem>{};
-        for (final band in embeddingBands(vector)) {
-          candidates.addAll((buckets[band] ?? const []).reversed.take(100));
-        }
-        MediaItem? best;
-        var similarity = .94;
-        for (final anchor in candidates) {
-          final score = cosine(vector, features[anchor.id]!.embedding);
-          if (score >= similarity) {
-            best = anchor;
-            similarity = score;
-          }
-        }
-        if (best != null) {
-          groups[membership[best.id]!].add(item);
-        } else {
-          membership[item.id] = groups.length;
-          groups.add([item]);
-          for (final band in embeddingBands(vector)) {
-            (buckets[band] ??= []).add(item);
-          }
-        }
-      }
-      for (final group in groups.where((g) => g.length > 1)) {
-        group.sort((a, b) {
-          final fav = (b.favorite ? 1 : 0).compareTo(a.favorite ? 1 : 0);
-          return fav != 0
-              ? fav
-              : (features[b.id]?.blur ?? 0).compareTo(
-                  features[a.id]?.blur ?? 0,
-                );
-        });
-        out.add(
-          ReviewGroup(
-            'Visually similar',
-            'High TinyCLIP similarity, with candidate prefiltering. Similarity can group different scenes. Best shot uses favorite state and sharpness.',
-            group,
-            bestId: group.first.id,
-          ),
-        );
-      }
+      final out = _semanticGroups((items, features));
       _similarRev = rev;
       _similarCache = out;
       return out;
@@ -789,7 +765,7 @@ class GalleryController extends ChangeNotifier {
     double rank(MediaItem a) {
       final f = features[a.id];
       if (f == null) return 0;
-      final p = model.predict(model.vector(a, f));
+      final p = model.labels >= 25 ? model.predict(model.vector(a, f)) : .5;
       return (f.screenshot ? 2 : 0) +
           (f.blur != null && f.blur! < 60 ? 2 : 0) +
           sizeOf(a) / 1073741824 +
@@ -839,4 +815,59 @@ class PersonFace {
   final MediaItem item;
   final FaceSample face;
   const PersonFace(this.key, this.item, this.face);
+}
+
+List<ReviewGroup> _semanticGroups(
+  (List<MediaItem>, Map<String, Features>) input,
+) {
+  final (items, features) = input;
+  final out = <ReviewGroup>[];
+  final buckets = <String, List<MediaItem>>{},
+      groups = <List<MediaItem>>[],
+      membership = <String, int>{};
+  final photos = items
+      .where((a) => !a.video && features[a.id]?.embedding.length == 512)
+      .toList();
+  for (final item in photos) {
+    final vector = features[item.id]!.embedding;
+    final candidates = <MediaItem>{};
+    for (final band in embeddingBands(vector)) {
+      candidates.addAll((buckets[band] ?? const []).reversed.take(100));
+    }
+    MediaItem? best;
+    var similarity = .94;
+    for (final anchor in candidates) {
+      final score = cosine(vector, features[anchor.id]!.embedding);
+      if (score >= similarity) {
+        best = anchor;
+        similarity = score;
+      }
+    }
+    if (best != null) {
+      groups[membership[best.id]!].add(item);
+    } else {
+      membership[item.id] = groups.length;
+      groups.add([item]);
+      for (final band in embeddingBands(vector)) {
+        (buckets[band] ??= []).add(item);
+      }
+    }
+  }
+  for (final group in groups.where((g) => g.length > 1)) {
+    group.sort((a, b) {
+      final fav = (b.favorite ? 1 : 0).compareTo(a.favorite ? 1 : 0);
+      return fav != 0
+          ? fav
+          : (features[b.id]?.blur ?? 0).compareTo(features[a.id]?.blur ?? 0);
+    });
+    out.add(
+      ReviewGroup(
+        'Visually similar',
+        'High TinyCLIP similarity, with candidate prefiltering. Similarity can group different scenes. Best shot uses favorite state and sharpness.',
+        group,
+        bestId: group.first.id,
+      ),
+    );
+  }
+  return out;
 }

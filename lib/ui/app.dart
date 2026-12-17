@@ -954,23 +954,29 @@ class CleanerScreen extends StatelessWidget {
         ),
       ),
       const SizedBox(height: 28),
-      const PixelTitle('A little room to breathe', size: 23),
-      const SizedBox(height: 18),
-      LayoutBuilder(
-        builder: (context, box) => Wrap(
-          spacing: 16,
-          runSpacing: 16,
-          children: [
-            for (final kind in CleanKind.values)
-              SizedBox(
-                width: box.maxWidth > 650
-                    ? (box.maxWidth - 16) / 2
-                    : box.maxWidth,
-                child: CleanerRow(c: c, kind: kind),
-              ),
-          ],
+      if (c.scanning || c.busy)
+        const Text(
+          "Cleanup suggestions update when the scan or refresh finishes.",
+        )
+      else ...[
+        const PixelTitle('A little room to breathe', size: 23),
+        const SizedBox(height: 18),
+        LayoutBuilder(
+          builder: (context, box) => Wrap(
+            spacing: 16,
+            runSpacing: 16,
+            children: [
+              for (final kind in CleanKind.values)
+                SizedBox(
+                  width: box.maxWidth > 650
+                      ? (box.maxWidth - 16) / 2
+                      : box.maxWidth,
+                  child: CleanerRow(c: c, kind: kind),
+                ),
+            ],
+          ),
         ),
-      ),
+      ],
       const SizedBox(height: 28),
       TextButton.icon(
         onPressed: () => push(context, ModelStatusScreen(c: c)),
